@@ -1,4 +1,3 @@
-# realtime_inference.py
 import argparse
 import time
 import threading
@@ -10,9 +9,11 @@ from PIL import Image
 import supervision as sv
 from ultralytics import YOLOE
 import cv2
-import torch  # 🔹 GPU 캐시 정리를 위해 추가
+import torch
 
-# Orbbec SDK (optional)
+# =========================
+# Orbbec SDK
+# =========================
 try:
     import pyorbbecsdk  # type: ignore
     from pyorbbecsdk import (
@@ -60,7 +61,7 @@ def annotate(image_pil: Image.Image, det: sv.Detections, class_names: List[str])
 
 
 # =========================
-# Camera backends
+# Camera Backends
 # =========================
 class CameraBase:
     def open(self): ...
@@ -69,18 +70,13 @@ class CameraBase:
 
 
 class OrbbecCamera(CameraBase):
-    """
-    COLOR 프로파일: 1280x720@30 요청 (장치 포맷에 맞춰 read에서 RGB로 변환)
-    """
     def __init__(self, width: int = 1280, height: int = 720, fps: int = 30):
         if not HAS_OBSDK:
             raise RuntimeError("pyorbbecsdk not available")
         self.width, self.height, self.fps = width, height, fps
         self.pipeline, self.config = None, None
 
-        # 안전 매핑: 환경에 따라 이름 다를 수 있음
         F = OBFormat
-
         def fmt(name: str, fallback: str):
             return getattr(F, name, getattr(F, fallback))
 
@@ -107,14 +103,14 @@ class OrbbecCamera(CameraBase):
         for fmt, w, h, fps in preferred:
             try:
                 chosen = plist.get_video_stream_profile(w, h, fmt, fps)
-                print(f"[INFO] Using profile: {{type: OB_STREAM_COLOR, format: {fmt.name}, width: {w}, height: {h}, fps: {fps}}}")
+                print(f"[INFO] Using profile: {fmt.name} {w}x{h}@{fps}")
                 break
             except OBError:
                 continue
 
         if chosen is None:
             chosen = plist.get_default_video_stream_profile()
-            print("[WARN] Preferred profiles unavailable. Fallback:", chosen)
+            print("[WARN] Using fallback profile")
 
         config.enable_stream(chosen)
         pipeline.start(config)
@@ -128,47 +124,22 @@ class OrbbecCamera(CameraBase):
         if cf is None:
             return None
 
-        try:
-            fmt = cf.get_format()
-        except Exception:
-            fmt = None
-
+        fmt = cf.get_format()
         buf = np.frombuffer(cf.get_data(), dtype=np.uint8)
         h, w = cf.get_height(), cf.get_width()
 
         if fmt in (self.FMT_RGB, getattr(OBFormat, "RGB", self.FMT_RGB)):
-            if buf.size < h * w * 3:
-                return None
             return buf.reshape((h, w, 3))
-
-        if fmt == self.FMT_YUYV:
-            if buf.size < h * w * 2:
-                return None
-            yuyv = buf.reshape((h, w, 2))
-            return cv2.cvtColor(yuyv, cv2.COLOR_YUV2RGB_YUY2)
-
-        if fmt == self.FMT_MJPG:
+        elif fmt == self.FMT_YUYV:
+            return cv2.cvtColor(buf.reshape((h, w, 2)), cv2.COLOR_YUV2RGB_YUY2)
+        elif fmt == self.FMT_MJPG:
             bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-            if bgr is None:
-                return None
             return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-
-        if fmt == self.FMT_BGRA:
-            if buf.size < h * w * 4:
-                return None
-            bgra = buf.reshape((h, w, 4))
-            return cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB)
-
-        if fmt == self.FMT_NV12:
-            if buf.size < int(h * w * 1.5):
-                return None
-            nv12 = buf.reshape((int(h * 1.5), w))
-            return cv2.cvtColor(nv12, cv2.COLOR_YUV2RGB_NV12)
-
-        try:
-            return buf.reshape((h, w, 3))
-        except Exception:
-            return None
+        elif fmt == self.FMT_BGRA:
+            return cv2.cvtColor(buf.reshape((h, w, 4)), cv2.COLOR_BGRA2RGB)
+        elif fmt == self.FMT_NV12:
+            return cv2.cvtColor(buf.reshape((int(h * 1.5), w)), cv2.COLOR_YUV2RGB_NV12)
+        return None
 
     def close(self):
         if self.pipeline:
@@ -209,7 +180,7 @@ def make_camera(prefer_orbbec: bool, cam_index: int, w: int, h: int, fps: int) -
 
 
 # =========================
-# Preview manager (항상 on)
+# Preview Manager
 # =========================
 class PreviewManager:
     def __init__(self, prefer_orbbec: bool, cam_index: int, w: int, h: int, fps: int):
@@ -218,6 +189,8 @@ class PreviewManager:
         self.latest_frame: Optional[np.ndarray] = None
         self.running = False
         self.thread: Optional[threading.Thread] = None
+        self._cap_fps_ema = 0.0
+        self._last_ts = None
 
     def start(self):
         if self.running:
@@ -229,6 +202,11 @@ class PreviewManager:
             while self.running:
                 try:
                     f = self.cam.read()
+                    now = time.time()
+                    if self._last_ts is not None:
+                        inst = 1.0 / max(1e-6, (now - self._last_ts))
+                        self._cap_fps_ema = 0.9 * self._cap_fps_ema + 0.1 * inst
+                    self._last_ts = now
                     if f is not None:
                         with self.frame_lock:
                             self.latest_frame = f
@@ -251,6 +229,9 @@ class PreviewManager:
         with self.frame_lock:
             return None if self.latest_frame is None else self.latest_frame.copy()
 
+    def get_capture_fps(self) -> float:
+        return float(self._cap_fps_ema)
+
 
 # =========================
 # Inference Controller
@@ -260,22 +241,16 @@ class InferenceController:
         self.checkpoint = checkpoint
         self.device = device
         self.pm = pm
-
         self.model: Optional[YOLOE] = None
         self.prompts: List[str] = ["person"]
-        self.conf: float = 0.25
-        self.iou: float = 0.45
+        self.conf = 0.25
+        self.iou = 0.45
         self.infer_running = False
-
-        # 프롬프트 변경 직후 워밍업 프레임 수 (잔상 제거)
         self._warmup_frames_default = 3
         self._warmup_left = 0
-
         self._model_lock = threading.Lock()
 
     def _new_model(self) -> YOLOE:
-        """매번 새로운 모델 생성 (이전 상태/임베딩 완전 초기화)"""
-        # 기존 모델 정리
         if self.model is not None:
             try:
                 del self.model
@@ -284,8 +259,6 @@ class InferenceController:
             self.model = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-
-        # 새 모델 로드
         m = YOLOE(self.checkpoint)
         m.to(self.device)
         return m
@@ -295,20 +268,15 @@ class InferenceController:
         self.prompts = plist
         self.conf = float(conf)
         self.iou = float(iou)
-
         with self._model_lock:
-            # 🔑 핵심: 매번 새로운 인스턴스로 교체
             self.model = self._new_model()
-            # 텍스트 임베딩 재설정
             self.model.set_classes(self.prompts, self.model.get_text_pe(self.prompts))
-
         self.infer_running = True
         self._warmup_left = self._warmup_frames_default
 
     def stop_infer(self):
         self.infer_running = False
         self._warmup_left = 0
-        # 🔑 모델 내려서 잔상/누적 상태 제거
         with self._model_lock:
             if self.model is not None:
                 try:
@@ -320,38 +288,25 @@ class InferenceController:
             torch.cuda.empty_cache()
 
     def run_once(self, frame_rgb: np.ndarray) -> Image.Image:
-        """infer_running이면 모델 추론 후 annotate, 아니면 원본 프레임 반환."""
         pil_in = Image.fromarray(frame_rgb)
         if not self.infer_running:
             return pil_in
-
-        # 프롬프트 변경/시작 직후 몇 프레임 드롭(버퍼/동기화)
         if self._warmup_left > 0:
             self._warmup_left -= 1
             return pil_in
-
         try:
             with self._model_lock:
                 if self.model is None:
                     return pil_in
                 results = self.model.predict(pil_in, conf=self.conf, iou=self.iou, verbose=False)
             det = sv.Detections.from_ultralytics(results[0])
-
-            # class_name 보강
             if "class_name" not in det.data:
-                names = []
-                for cid in (det.class_id or []):
-                    if cid is None or int(cid) >= len(self.prompts) or int(cid) < 0:
-                        names.append("unknown")
-                    else:
-                        names.append(self.prompts[int(cid)])
-                det.data["class_name"] = np.array(names, dtype=object)
-
-            # 검출 0개여도 항상 PIL 반환
+                det.data["class_name"] = np.array(
+                    [self.prompts[int(cid)] if 0 <= int(cid) < len(self.prompts) else "unknown" for cid in det.class_id],
+                    dtype=object
+                )
             return annotate(pil_in, det, self.prompts) if len(det) > 0 else pil_in
-
         except Exception:
-            # 에러 시에도 스트림 유지
             return pil_in
 
 
@@ -359,18 +314,18 @@ class InferenceController:
 # Gradio App
 # =========================
 def build_app(checkpoint: str, device: str, prefer_orbbec: bool, cam_index: int, w: int, h: int, fps: int):
-
     pm = PreviewManager(prefer_orbbec, cam_index, w, h, fps)
     ctrl = InferenceController(checkpoint, device, pm)
 
-    with gr.Blocks(title="YOLO-E Live Inference (Single View)") as demo:
+    with gr.Blocks(title="YOLO-E Live Inference") as demo:
         with gr.Row():
             with gr.Column(scale=5):
                 status_md = gr.Markdown("**Not inferencing**")
-                live_out = gr.Image(type="pil", label="Live View (raw or annotated)", streaming=True)
+                fps_md = gr.Markdown("FPS: 0.0 | Capture: 0.0")
+                live_out = gr.Image(type="pil", label="Live View", streaming=True)
 
             with gr.Column(scale=3):
-                promtp_md = gr.Markdown("**Put your text prompts**")
+                gr.Markdown("**Enter Text Prompt**")
                 prompts = gr.Textbox(label="Text Prompts", value="person,bus", lines=4)
                 conf = gr.Slider(0.05, 0.9, value=0.25, step=0.05, label="Confidence")
                 iou = gr.Slider(0.1, 0.9, value=0.45, step=0.05, label="IoU")
@@ -378,22 +333,30 @@ def build_app(checkpoint: str, device: str, prefer_orbbec: bool, cam_index: int,
                     btn_start = gr.Button("Start Inference", variant="primary")
                     btn_stop = gr.Button("Stop Inference", variant="stop")
 
-        # 단일 스트림(상시 동작, 좌측 창만 갱신)
-        def unified_stream() -> Generator[Image.Image, None, None]:
+        # unified stream
+        def unified_stream() -> Generator[tuple, None, None]:
             pm.start()
-            # 첫 프레임 빠르게 채움
-            yield Image.fromarray(np.zeros((h if h > 0 else 720, w if w > 0 else 1280, 3), dtype=np.uint8))
+            proc_fps_ema = 0.0
+            last = time.time()
+            blank = np.zeros((h, w, 3), dtype=np.uint8)
+            yield Image.fromarray(blank), "FPS: 0.0 | Capture: 0.0"
             while True:
                 frame = pm.get_latest()
                 if frame is None:
-                    time.sleep(0.006)
+                    time.sleep(0.005)
                     continue
+                t0 = time.time()
                 img = ctrl.run_once(frame)
-                yield img
+                t1 = time.time()
+                inst = 1.0 / max(1e-6, (t1 - last))
+                proc_fps_ema = 0.9 * proc_fps_ema + 0.1 * inst
+                last = t1
+                cap_fps = pm.get_capture_fps()
+                fps_text = f"**FPS:** {proc_fps_ema:.1f} | **Capture:** {cap_fps:.1f}"
+                yield img, fps_text
 
-        demo.load(fn=unified_stream, inputs=None, outputs=[live_out])
+        demo.load(fn=unified_stream, inputs=None, outputs=[live_out, fps_md])
 
-        # 상태 토글
         def on_start(prompts_text, conf_val, iou_val):
             ctrl.start_infer(prompts_text, conf_val, iou_val)
             return gr.update(value="**Inference running...**")
@@ -411,13 +374,13 @@ def build_app(checkpoint: str, device: str, prefer_orbbec: bool, cam_index: int,
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", type=str, default="yoloe-v8l-seg.pt")
-    ap.add_argument("--device", type=str, default="cuda:0")  # 또는 cpu
+    ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--host", type=str, default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--prefer-orbbec", action="store_true")
     ap.add_argument("--camera-index", type=int, default=0)
-    ap.add_argument("--width", type=int, default=1920)
-    ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=int, default=30)
     return ap.parse_args()
 
